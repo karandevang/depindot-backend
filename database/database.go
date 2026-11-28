@@ -66,6 +66,7 @@ func Migrate() {
 		&models.Task{},
 		&models.Worker{},
 		&models.Result{},
+		&models.Customer{},
 	)
 
 	if err != nil {

@@ -9,6 +9,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
+	"github.com/karanhassan/depindot-mvp/auth"
 	"github.com/karanhassan/depindot-mvp/config"
 	"github.com/karanhassan/depindot-mvp/database"
 	"github.com/karanhassan/depindot-mvp/models"
@@ -41,23 +42,47 @@ func RegisterWorker(c *gin.Context) {
 		return
 	}
 
+	token, tokenHash, err := auth.NewSecret(auth.WorkerTokenPrefix)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create worker token"})
+		return
+	}
+
 	// Check if worker already exists
 	var existingWorker models.Worker
 	result := database.DB.Where("device_id = ?", req.DeviceID).First(&existingWorker)
 
 	if result.Error == nil {
-		// Worker exists - update last_seen
+		// The device ID is shown on screen, so knowing it must not be enough to
+		// take over a worker. A token is (re)issued only if the worker has none
+		// yet (registered before tokens existed) or the caller proves it holds
+		// the current one.
+		holdsToken := existingWorker.TokenHash != nil &&
+			auth.Hash(auth.BearerToken(c)) == *existingWorker.TokenHash
+		if existingWorker.TokenHash != nil && !holdsToken {
+			c.JSON(http.StatusConflict, gin.H{
+				"error": "Device already registered",
+				"hint":  "Register with a new device_id, or send the current worker token",
+			})
+			return
+		}
+
 		existingWorker.LastSeen = time.Now()
-		database.DB.Save(&existingWorker)
+		existingWorker.TokenHash = &tokenHash
+		if err := database.DB.Save(&existingWorker).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to issue worker token"})
+			return
+		}
 
 		c.JSON(http.StatusOK, gin.H{
 			"worker_id":        existingWorker.ID,
+			"worker_token":     token,
 			"device_id":        existingWorker.DeviceID,
 			"reputation_score": existingWorker.ReputationScore,
 			"is_flagged":       existingWorker.IsFlagged,
 			"total_tasks":      existingWorker.TotalTasks,
 			"correct_tasks":    existingWorker.CorrectTasks,
-			"message":          "Worker already registered, updated last_seen",
+			"message":          "Worker already registered, issued a new token",
 		})
 		return
 	}
@@ -65,6 +90,7 @@ func RegisterWorker(c *gin.Context) {
 	// Create new worker
 	worker := models.Worker{
 		DeviceID:        req.DeviceID,
+		TokenHash:       &tokenHash,
 		ReputationScore: 100,
 		IsFlagged:       false,
 		TotalTasks:      0,
@@ -80,9 +106,10 @@ func RegisterWorker(c *gin.Context) {
 		return
 	}
 
-	// Return success
+	// Return success. worker_token is shown only here — the server keeps a hash.
 	c.JSON(http.StatusCreated, gin.H{
 		"worker_id":        worker.ID,
+		"worker_token":     token,
 		"device_id":        worker.DeviceID,
 		"reputation_score": worker.ReputationScore,
 		"is_flagged":       worker.IsFlagged,
@@ -90,32 +117,12 @@ func RegisterWorker(c *gin.Context) {
 	})
 }
 
-// GetNextTask handles GET /api/worker/next-task?worker_id=xxx
+// GetNextTask handles GET /api/worker/next-task (worker token required).
+// The worker comes from the token; an optional worker_id query must match it.
 func GetNextTask(c *gin.Context) {
-	// Get worker_id from query parameter
-	workerIDStr := c.Query("worker_id")
-	if workerIDStr == "" {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "worker_id query parameter is required",
-		})
-		return
-	}
-
-	// Parse worker ID
-	workerID, err := uuid.Parse(workerIDStr)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "Invalid worker_id format",
-		})
-		return
-	}
-
-	// Verify worker exists and is not flagged
-	var worker models.Worker
-	if err := database.DB.First(&worker, "id = ?", workerID).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{
-			"error": "Worker not found",
-		})
+	worker := auth.Worker(c)
+	workerID := worker.ID
+	if !sameWorker(c, c.Query("worker_id"), workerID) {
 		return
 	}
 
@@ -134,7 +141,9 @@ func GetNextTask(c *gin.Context) {
 	// Atomically lease the oldest pending task this worker hasn't answered yet.
 	// Optional: only hand out task types this worker can run,
 	// e.g. ?model_types=image_classification,text_classification
-	task, err := queue.Claim(database.DB, workerID, parseModelTypes(c.Query("model_types")), config.LeaseTTL())
+	// Some of the time (CANARY_RATE) a known-answer canary is served instead;
+	// it looks exactly like a normal task to the worker.
+	task, err := queue.Claim(database.DB, workerID, parseModelTypes(c.Query("model_types")), config.LeaseTTL(), config.CanaryRate())
 	if errors.Is(err, queue.ErrNoTask) {
 		c.JSON(http.StatusNotFound, gin.H{
 			"message": "No tasks available at the moment",
@@ -161,12 +170,13 @@ func GetNextTask(c *gin.Context) {
 
 // SubmitResultRequest represents result submission
 type SubmitResultRequest struct {
-	TaskID     string `json:"task_id" binding:"required"`
-	WorkerID   string `json:"worker_id" binding:"required"`
+	TaskID string `json:"task_id" binding:"required"`
+	// Optional: the worker comes from the token; if sent it must match.
+	WorkerID   string `json:"worker_id"`
 	ResultData string `json:"result_data" binding:"required"`
 }
 
-// SubmitResult handles POST /api/worker/submit-result
+// SubmitResult handles POST /api/worker/submit-result (worker token required)
 func SubmitResult(c *gin.Context) {
 	var req SubmitResultRequest
 
@@ -188,11 +198,8 @@ func SubmitResult(c *gin.Context) {
 		return
 	}
 
-	workerID, err := uuid.Parse(req.WorkerID)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "Invalid worker_id format",
-		})
+	workerID := auth.Worker(c).ID
+	if !sameWorker(c, req.WorkerID, workerID) {
 		return
 	}
 
@@ -201,15 +208,6 @@ func SubmitResult(c *gin.Context) {
 	if err := database.DB.First(&task, "id = ?", taskID).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{
 			"error": "Task not found",
-		})
-		return
-	}
-
-	// Verify worker exists
-	var worker models.Worker
-	if err := database.DB.First(&worker, "id = ?", workerID).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{
-			"error": "Worker not found",
 		})
 		return
 	}
@@ -236,9 +234,9 @@ func SubmitResult(c *gin.Context) {
 	}
 
 	// Save the result and release the lease. The task goes back to "pending"
-	// until it has RequiredWorkers results, then moves to "processing".
-	// The worker is credited WORKER_REWARD_PER_TASK for the accepted result.
-	// TODO: credit only once the result is verified (majority vote / canaries).
+	// until it has RequiredWorkers results; then the results are verified by
+	// majority vote. The reward (WORKER_REWARD_PER_TASK) is recorded now but
+	// only counts as earned once the result is verified as correct.
 	reward := config.WorkerRewardMicros()
 	newResult, resultsCount, newStatus, err := queue.Complete(database.DB, taskID, workerID, req.ResultData, reward)
 	if errors.Is(err, queue.ErrLeaseNotHeld) {
@@ -256,8 +254,6 @@ func SubmitResult(c *gin.Context) {
 		return
 	}
 
-	// TODO: Trigger verification once a task reaches "processing" (Day 5)
-
 	// Return success, with the worker's updated earnings so the app shows the
 	// server's numbers instead of counting locally.
 	resp := gin.H{
@@ -268,7 +264,9 @@ func SubmitResult(c *gin.Context) {
 		"required":      task.RequiredWorkers,
 		"task_status":   newStatus,
 		"reward":        config.MicrosToDollars(newResult.RewardMicros),
-		"message":       "Result submitted successfully",
+		// "pending" until enough results arrive; "verified"/"unresolved" after
+		"verification": verificationStatus(newResult),
+		"message":      "Result submitted successfully",
 	}
 	if e, err := queue.WorkerEarnings(database.DB, workerID, time.Now()); err == nil {
 		resp["earnings"] = earningsJSON(e)
@@ -279,7 +277,11 @@ func SubmitResult(c *gin.Context) {
 // earningsJSON is the earnings block shared by submit-result and worker stats.
 func earningsJSON(e queue.Earnings) gin.H {
 	return gin.H{
+		// Earned = verified correct results only. Pending = awaiting verification.
 		"total":           config.MicrosToDollars(e.TotalMicros),
+		"pending":         config.MicrosToDollars(e.PendingMicros),
+		"pending_tasks":   e.PendingResults,
+		"rejected_tasks":  e.RejectedResults,
 		"last_24h":        config.MicrosToDollars(e.Last24hMicros),
 		"last_7d":         config.MicrosToDollars(e.Last7dMicros),
 		"paid_tasks":      e.Results,
@@ -289,25 +291,12 @@ func earningsJSON(e queue.Earnings) gin.H {
 	}
 }
 
-// GetWorkerStats handles GET /api/worker/:id/stats
+// GetWorkerStats handles GET /api/worker/:id/stats (worker token required;
+// a worker can only read its own stats)
 func GetWorkerStats(c *gin.Context) {
-	// Get worker ID from URL
-	idParam := c.Param("id")
-
-	workerID, err := uuid.Parse(idParam)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "Invalid worker ID format",
-		})
-		return
-	}
-
-	// Find worker
-	var worker models.Worker
-	if err := database.DB.First(&worker, "id = ?", workerID).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{
-			"error": "Worker not found",
-		})
+	worker := *auth.Worker(c)
+	workerID := worker.ID
+	if !sameWorker(c, c.Param("id"), workerID) {
 		return
 	}
 
@@ -363,4 +352,32 @@ func parseModelTypes(raw string) []string {
 		}
 	}
 	return types
+}
+
+// sameWorker checks an optional worker ID sent by the client against the
+// authenticated worker. Empty is fine (the token decides); a different ID gets
+// 403 so one worker can't act as, or read, another. Returns false if it responded.
+func sameWorker(c *gin.Context, claimed string, authed uuid.UUID) bool {
+	if claimed == "" {
+		return true
+	}
+	if id, err := uuid.Parse(claimed); err != nil || id != authed {
+		c.JSON(http.StatusForbidden, gin.H{"error": "worker_id does not match the worker token"})
+		return false
+	}
+	return true
+}
+
+// verificationStatus describes where a submitted result stands.
+func verificationStatus(r models.Result) string {
+	switch {
+	case !r.IsVerified:
+		return "pending"
+	case r.IsCorrect == nil:
+		return "unresolved"
+	case *r.IsCorrect:
+		return "correct"
+	default:
+		return "incorrect"
+	}
 }

@@ -9,8 +9,12 @@ import (
 
 // Worker represents a device contributing compute power
 type Worker struct {
-	ID              uuid.UUID `gorm:"type:uuid;primary_key" json:"id"`
-	DeviceID        string    `gorm:"type:varchar(100);unique;not null" json:"device_id"`
+	ID       uuid.UUID `gorm:"type:uuid;primary_key" json:"id"`
+	DeviceID string    `gorm:"type:varchar(100);unique;not null" json:"device_id"`
+	// SHA-256 (hex) of the worker's secret token. The token itself is shown
+	// once at registration and never stored. Nil for workers registered
+	// before tokens existed; they get one on their next register call.
+	TokenHash       *string   `gorm:"type:char(64);uniqueIndex" json:"-"`
 	ReputationScore int       `gorm:"default:100" json:"reputation_score"`
 	IsFlagged       bool      `gorm:"default:false" json:"is_flagged"`
 	TotalTasks      int       `gorm:"default:0" json:"total_tasks"`

@@ -9,12 +9,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/gin-gonic/gin"
-
 	"github.com/karanhassan/depindot-mvp/config"
 	"github.com/karanhassan/depindot-mvp/database"
-	"github.com/karanhassan/depindot-mvp/handlers"
 	"github.com/karanhassan/depindot-mvp/queue"
+	"github.com/karanhassan/depindot-mvp/server"
 )
 
 func main() {
@@ -37,53 +35,18 @@ func main() {
 	}
 	queue.StartReaper(context.Background(), database.DB, reapEvery)
 
+	// Verify tasks that collected enough results before verification existed
+	if n, err := queue.VerifyReady(database.DB); err != nil {
+		log.Println("⚠️  Verification sweep failed:", err)
+	} else {
+		log.Printf("✅ Verification: %d waiting task(s) verified at startup, canary rate %.0f%%\n", n, config.CanaryRate()*100)
+	}
+
 	// Setup graceful shutdown
 	setupGracefulShutdown()
 
-	// Initialize Gin router
-	router := gin.Default()
-
-	// ===== HEALTH & INFO ENDPOINTS =====
-	router.GET("/health", func(c *gin.Context) {
-		c.JSON(200, gin.H{
-			"status":   "healthy",
-			"message":  "DepinDot MVP is running!",
-			"version":  "1.0.0",
-			"database": "connected",
-		})
-	})
-
-	router.GET("/db-info", func(c *gin.Context) {
-		sqlDB, _ := database.DB.DB()
-		stats := sqlDB.Stats()
-
-		c.JSON(200, gin.H{
-			"connections": gin.H{
-				"open":     stats.OpenConnections,
-				"in_use":   stats.InUse,
-				"idle":     stats.Idle,
-				"max_open": stats.MaxOpenConnections,
-			},
-		})
-	})
-
-	// ===== API ROUTES =====
-	api := router.Group("/api")
-	{
-		// Task endpoints
-		api.POST("/tasks", handlers.CreateTask)
-		api.GET("/tasks/:id", handlers.GetTask)
-		api.GET("/tasks", handlers.ListTasks)
-		api.GET("/tasks/:id/results", handlers.GetTaskResults)
-
-		// Worker endpoints
-		api.POST("/worker/register", handlers.RegisterWorker)
-		api.GET("/worker/next-task", handlers.GetNextTask)
-		api.POST("/worker/submit-result", handlers.SubmitResult)
-		api.GET("/worker/:id/stats", handlers.GetWorkerStats)
-
-		api.GET("/stats", handlers.GetSystemStats)
-	}
+	// Initialize Gin router with all routes
+	router := server.NewRouter()
 
 	// Get port
 	port := os.Getenv("PORT")

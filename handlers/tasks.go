@@ -8,6 +8,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
+	"github.com/karanhassan/depindot-mvp/auth"
 	"github.com/karanhassan/depindot-mvp/database"
 	"github.com/karanhassan/depindot-mvp/models"
 )
@@ -67,12 +68,13 @@ func CreateTask(c *gin.Context) {
 	}
 
 	// Create task
+	customerID := auth.Customer(c).ID
 	task := models.Task{
 		TaskData:        req.TaskData,
 		ModelType:       req.ModelType,
 		Status:          "pending",
 		RequiredWorkers: 3,
-		IsCanary:        false, // TODO: Implement canary logic in Day 6
+		CustomerID:      &customerID,
 	}
 
 	// Save to database
@@ -109,9 +111,9 @@ func GetTask(c *gin.Context) {
 		return
 	}
 
-	// Find task in database
+	// Find the task — only among this customer's tasks (others look like 404)
 	var task models.Task
-	if err := database.DB.First(&task, "id = ?", taskID).Error; err != nil {
+	if err := database.DB.First(&task, "id = ? AND customer_id = ?", taskID, auth.Customer(c).ID).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{
 			"error":   "Task not found",
 			"task_id": taskID,
@@ -135,7 +137,7 @@ func GetTask(c *gin.Context) {
 		"task_data":        task.TaskData,
 		"model_type":       task.ModelType,
 		"status":           task.Status,
-		"is_canary":        task.IsCanary,
+		"result":           task.ConsensusResult, // agreed answer once verified
 		"required_workers": task.RequiredWorkers,
 		"results_count":    resultsCount,
 		"verified_count":   verifiedCount,
@@ -144,13 +146,13 @@ func GetTask(c *gin.Context) {
 	})
 }
 
-// ListTasks handles GET /api/tasks (list all tasks)
+// ListTasks handles GET /api/tasks (this customer's 10 most recent tasks)
 func ListTasks(c *gin.Context) {
 	// Get query parameters
 	status := c.DefaultQuery("status", "")
 
 	// Build query
-	query := database.DB.Model(&models.Task{})
+	query := database.DB.Model(&models.Task{}).Where("customer_id = ?", auth.Customer(c).ID)
 
 	// Filter by status if provided
 	if status != "" {
@@ -183,45 +185,40 @@ func GetTaskResults(c *gin.Context) {
 	}
 
 	var task models.Task
-	if err := database.DB.First(&task, "id = ?", taskID).Error; err != nil {
+	if err := database.DB.First(&task, "id = ? AND customer_id = ?", taskID, auth.Customer(c).ID).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Task not found"})
 		return
 	}
 
 	var results []models.Result
-	database.DB.Where("task_id = ?", taskID).Find(&results)
+	database.DB.Where("task_id = ?", taskID).Order("submitted_at ASC").Find(&results)
 
-	type ResultWithWorker struct {
-		ResultID    uuid.UUID `json:"result_id"`
-		WorkerID    uuid.UUID `json:"worker_id"`
-		DeviceID    string    `json:"device_id"`
+	// Individual worker answers, without worker identities: customers get
+	// the output, never who (which phone) produced it.
+	type ResultView struct {
 		ResultData  string    `json:"result_data"`
 		SubmittedAt time.Time `json:"submitted_at"`
 		IsVerified  bool      `json:"is_verified"`
+		IsCorrect   *bool     `json:"is_correct"` // matches the agreed answer
 	}
 
-	var enrichedResults []ResultWithWorker
+	views := make([]ResultView, 0, len(results))
 	for _, result := range results {
-		var worker models.Worker
-		database.DB.First(&worker, "id = ?", result.WorkerID)
-
-		enrichedResults = append(enrichedResults, ResultWithWorker{
-			ResultID:    result.ID,
-			WorkerID:    result.WorkerID,
-			DeviceID:    worker.DeviceID,
+		views = append(views, ResultView{
 			ResultData:  result.ResultData,
 			SubmittedAt: result.SubmittedAt,
 			IsVerified:  result.IsVerified,
+			IsCorrect:   result.IsCorrect,
 		})
 	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"task_id":       task.ID,
-		"task_data":     task.TaskData,
 		"status":        task.Status,
+		"result":        task.ConsensusResult,
 		"results_count": len(results),
 		"required":      task.RequiredWorkers,
-		"results":       enrichedResults,
+		"results":       views,
 	})
 }
 

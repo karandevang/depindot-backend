@@ -3,63 +3,19 @@ package queue
 import (
 	"errors"
 	"fmt"
-	"os"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/joho/godotenv"
-	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 
+	"github.com/karanhassan/depindot-mvp/internal/testdb"
 	"github.com/karanhassan/depindot-mvp/models"
 )
 
-// testDB connects with the DB_* settings from ../.env (or the environment) and
-// works inside a fresh, throwaway schema that is dropped when the test ends,
-// so the real tables are never touched. Skips when no database is configured.
-func testDB(t *testing.T) *gorm.DB {
-	t.Helper()
-	_ = godotenv.Load("../.env")
-	if os.Getenv("DB_HOST") == "" {
-		t.Skip("DB_HOST not set; skipping Postgres-backed queue tests")
-	}
-	base := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
-		os.Getenv("DB_HOST"), os.Getenv("DB_PORT"), os.Getenv("DB_USER"),
-		os.Getenv("DB_PASSWORD"), os.Getenv("DB_NAME"))
-	quiet := &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)}
-
-	admin, err := gorm.Open(postgres.Open(base), quiet)
-	if err != nil {
-		t.Skipf("cannot connect to Postgres: %v", err)
-	}
-	schema := "queue_test_" + uuid.NewString()[:8]
-	if err := admin.Exec("CREATE SCHEMA " + schema).Error; err != nil {
-		t.Fatalf("create schema: %v", err)
-	}
-	t.Cleanup(func() {
-		admin.Exec("DROP SCHEMA " + schema + " CASCADE")
-		if sqlDB, err := admin.DB(); err == nil {
-			sqlDB.Close()
-		}
-	})
-
-	db, err := gorm.Open(postgres.Open(base+" search_path="+schema), quiet)
-	if err != nil {
-		t.Fatalf("open test schema: %v", err)
-	}
-	t.Cleanup(func() {
-		if sqlDB, err := db.DB(); err == nil {
-			sqlDB.Close()
-		}
-	})
-	if err := db.AutoMigrate(&models.Task{}, &models.Worker{}, &models.Result{}); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	return db
-}
+// testDB is an isolated, throwaway Postgres schema (see internal/testdb).
+func testDB(t *testing.T) *gorm.DB { return testdb.Open(t) }
 
 func newWorker(t *testing.T, db *gorm.DB) uuid.UUID {
 	t.Helper()
@@ -98,7 +54,7 @@ func TestClaimSetsLeaseAndServesOldestFirst(t *testing.T) {
 	newer := newTask(t, db, 3, now)
 	older := newTask(t, db, 3, now.Add(-time.Minute))
 
-	got, err := Claim(db, w, nil, time.Minute)
+	got, err := Claim(db, w, nil, time.Minute, 0)
 	if err != nil {
 		t.Fatalf("Claim: %v", err)
 	}
@@ -122,10 +78,10 @@ func TestClaimFiltersModelTypes(t *testing.T) {
 	text := models.Task{TaskData: "hello world", ModelType: "text-embedding", Status: "pending", RequiredWorkers: 3}
 	db.Create(&text)
 
-	if _, err := Claim(db, w, []string{"image_classification"}, time.Minute); !errors.Is(err, ErrNoTask) {
+	if _, err := Claim(db, w, []string{"image_classification"}, time.Minute, 0); !errors.Is(err, ErrNoTask) {
 		t.Fatalf("Claim with image filter = %v, want ErrNoTask", err)
 	}
-	got, err := Claim(db, w, []string{"text-embedding"}, time.Minute)
+	got, err := Claim(db, w, []string{"text-embedding"}, time.Minute, 0)
 	if err != nil || got.ID != text.ID {
 		t.Fatalf("Claim with text filter = %v, %v; want task %s", got, err, text.ID)
 	}
@@ -155,7 +111,7 @@ func TestConcurrentClaimsNeverDoubleAssign(t *testing.T) {
 		go func(w uuid.UUID) {
 			defer wg.Done()
 			<-start
-			task, err := Claim(db, w, nil, time.Minute)
+			task, err := Claim(db, w, nil, time.Minute, 0)
 			if errors.Is(err, ErrNoTask) {
 				return
 			}
@@ -189,10 +145,10 @@ func TestExpiredLeaseIsRequeuedForAnotherWorker(t *testing.T) {
 	slow, other := newWorker(t, db), newWorker(t, db)
 	id := newTask(t, db, 3, time.Now())
 
-	if _, err := Claim(db, slow, nil, time.Second); err != nil {
+	if _, err := Claim(db, slow, nil, time.Second, 0); err != nil {
 		t.Fatalf("Claim: %v", err)
 	}
-	if _, err := Claim(db, other, nil, time.Minute); !errors.Is(err, ErrNoTask) {
+	if _, err := Claim(db, other, nil, time.Minute, 0); !errors.Is(err, ErrNoTask) {
 		t.Fatalf("task should be leased; other worker got err=%v", err)
 	}
 
@@ -208,7 +164,7 @@ func TestExpiredLeaseIsRequeuedForAnotherWorker(t *testing.T) {
 		t.Fatalf("after reap: status=%s worker=%v expires=%v; want pending with no lease", task.Status, task.AssignedWorkerID, task.LeaseExpiresAt)
 	}
 
-	got, err := Claim(db, other, nil, time.Minute)
+	got, err := Claim(db, other, nil, time.Minute, 0)
 	if err != nil || got.ID != id {
 		t.Fatalf("other worker Claim = %v, %v; want requeued task %s", got, err, id)
 	}
@@ -235,14 +191,14 @@ func TestReapFreesLegacyAssignedTasksWithoutLease(t *testing.T) {
 }
 
 // A task needing 3 results is handed to 3 different workers in turn, then
-// leaves the queue; no worker gets the same task twice.
+// leaves the queue (verified, as all three agree); no worker gets it twice.
 func TestCompleteRequeuesUntilRequiredResults(t *testing.T) {
 	db := testDB(t)
 	id := newTask(t, db, 3, time.Now())
 	workers := []uuid.UUID{newWorker(t, db), newWorker(t, db), newWorker(t, db)}
 
 	for i, w := range workers {
-		if _, err := Claim(db, w, nil, time.Minute); err != nil {
+		if _, err := Claim(db, w, nil, time.Minute, 0); err != nil {
 			t.Fatalf("worker %d Claim: %v", i, err)
 		}
 		_, count, status, err := Complete(db, id, w, "label", 80_000)
@@ -251,13 +207,13 @@ func TestCompleteRequeuesUntilRequiredResults(t *testing.T) {
 		}
 		wantStatus := "pending"
 		if i == len(workers)-1 {
-			wantStatus = "processing"
+			wantStatus = "verified"
 		}
 		if count != int64(i+1) || status != wantStatus {
 			t.Fatalf("after worker %d: count=%d status=%s; want %d %s", i, count, status, i+1, wantStatus)
 		}
 		// The same worker can't pick the task up again.
-		if _, err := Claim(db, w, nil, time.Minute); !errors.Is(err, ErrNoTask) {
+		if _, err := Claim(db, w, nil, time.Minute, 0); !errors.Is(err, ErrNoTask) {
 			t.Fatalf("worker %d re-Claim = %v, want ErrNoTask", i, err)
 		}
 	}
@@ -275,7 +231,7 @@ func TestCompleteRejectsWorkerWithoutLease(t *testing.T) {
 	if _, _, _, err := Complete(db, id, holder, "x", 80_000); !errors.Is(err, ErrLeaseNotHeld) {
 		t.Fatalf("Complete on unclaimed task = %v, want ErrLeaseNotHeld", err)
 	}
-	if _, err := Claim(db, holder, nil, time.Minute); err != nil {
+	if _, err := Claim(db, holder, nil, time.Minute, 0); err != nil {
 		t.Fatalf("Claim: %v", err)
 	}
 	// Claimed by someone else.
@@ -289,18 +245,20 @@ func TestCompleteRejectsWorkerWithoutLease(t *testing.T) {
 	}
 }
 
-// Earnings come from the reward stored on each accepted result, summed over
-// rolling windows; sub-cent rewards add up exactly.
+// Earnings come from the reward stored on each verified-correct result,
+// summed over rolling windows; sub-cent rewards add up exactly. Unverified
+// results are pending, wrong ones earn nothing.
 func TestWorkerEarningsSumsCreditedRewards(t *testing.T) {
 	db := testDB(t)
 	w, other := newWorker(t, db), newWorker(t, db)
 
-	pay := func(worker uuid.UUID, reward int64) uuid.UUID {
-		newTask(t, db, 3, time.Now())
-		// Complete whichever task the worker is handed (the oldest it hasn't answered)
-		task, err := Claim(db, worker, nil, time.Minute)
-		if err != nil {
-			t.Fatalf("Claim: %v", err)
+	// required=1: a single result verifies itself (majority of one), so it's paid
+	answer := func(worker uuid.UUID, required int, reward int64) uuid.UUID {
+		id := newTask(t, db, required, time.Now())
+		db.Model(&models.Task{}).Where("id = ?", id).Update("created_at", time.Now().Add(-time.Hour)) // serve it first
+		task, err := Claim(db, worker, nil, time.Minute, 0)
+		if err != nil || task.ID != id {
+			t.Fatalf("Claim = %v, %v; want task %s", task, err, id)
 		}
 		res, _, _, err := Complete(db, task.ID, worker, "label", reward)
 		if err != nil {
@@ -308,17 +266,19 @@ func TestWorkerEarningsSumsCreditedRewards(t *testing.T) {
 		}
 		return res.ID
 	}
-	pay(w, 80_000)        // $0.08 now
-	pay(w, 1_500)         // $0.0015 now
-	old := pay(w, 80_000) // $0.08, moved to 3 days ago below
-	pay(other, 999_000)   // someone else's earnings must not count
+	answer(w, 1, 80_000)        // $0.08 now — paid
+	answer(w, 1, 1_500)         // $0.0015 now — paid
+	old := answer(w, 1, 80_000) // $0.08, moved to 3 days ago below — paid
+	answer(other, 1, 999_000)   // someone else's earnings must not count
+	answer(w, 3, 50_000)        // waiting for 2 more workers — pending
 	db.Model(&models.Result{}).Where("id = ?", old).Update("submitted_at", time.Now().Add(-72*time.Hour))
 
 	e, err := WorkerEarnings(db, w, time.Now())
 	if err != nil {
 		t.Fatalf("WorkerEarnings: %v", err)
 	}
-	want := Earnings{TotalMicros: 161_500, Last24hMicros: 81_500, Last7dMicros: 161_500, Results: 3, Last24hResults: 2}
+	want := Earnings{TotalMicros: 161_500, Last24hMicros: 81_500, Last7dMicros: 161_500, Results: 3, Last24hResults: 2,
+		PendingMicros: 50_000, PendingResults: 1}
 	if e != want {
 		t.Fatalf("earnings = %+v, want %+v", e, want)
 	}

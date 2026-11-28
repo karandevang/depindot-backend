@@ -32,8 +32,23 @@ func LeaseReapInterval() time.Duration {
 	return secondsEnv("LEASE_REAP_INTERVAL_SECONDS", 15)
 }
 
-// WorkerRewardMicros is what a worker earns per accepted result, in millionths
-// of a dollar. Set WORKER_REWARD_PER_TASK in dollars (default "0.08").
+// CanaryRate is the chance (0..1) that next-task serves a known-answer canary
+// instead of a normal task (CANARY_RATE, default 0.1).
+func CanaryRate() float64 {
+	v := os.Getenv("CANARY_RATE")
+	if v == "" {
+		return 0.1
+	}
+	r, err := strconv.ParseFloat(v, 64)
+	if err != nil || r < 0 || r > 1 {
+		log.Printf("⚠️  Ignoring invalid CANARY_RATE=%q, using 0.1\n", v)
+		return 0.1
+	}
+	return r
+}
+
+// WorkerRewardMicros is what a worker earns per verified-correct result, in
+// millionths of a dollar. Set WORKER_REWARD_PER_TASK in dollars (default "0.08").
 func WorkerRewardMicros() int64 {
 	const def = 80_000
 	v := os.Getenv("WORKER_REWARD_PER_TASK")

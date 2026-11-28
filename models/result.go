@@ -9,9 +9,9 @@ import (
 
 // Result represents a worker's submission for a task
 type Result struct {
-	ID          uuid.UUID  `gorm:"type:uuid;primary_key" json:"id"`
-	TaskID      uuid.UUID  `gorm:"type:uuid;not null;index" json:"task_id"`
-	WorkerID    uuid.UUID  `gorm:"type:uuid;not null;index" json:"worker_id"`
+	ID       uuid.UUID `gorm:"type:uuid;primary_key" json:"id"`
+	TaskID   uuid.UUID `gorm:"type:uuid;not null;index" json:"task_id"`
+	WorkerID uuid.UUID `gorm:"type:uuid;not null;index" json:"worker_id"`
 	// Worker output. image_classification: JSON like
 	// {"label":"envelope","confidence":0.41,"top":[{"label":"envelope","score":0.41},...]};
 	// plain label strings from older app versions are also accepted.
@@ -20,11 +20,11 @@ type Result struct {
 	// (80000 = $0.08). Integer so sub-cent rewards never hit float rounding.
 	RewardMicros int64      `gorm:"not null;default:0" json:"reward_micros"`
 	IsVerified   bool       `gorm:"default:false" json:"is_verified"`
-	IsCorrect   *bool      `gorm:"default:null" json:"is_correct"` // null until verified
-	SubmittedAt time.Time  `json:"submitted_at"`
-	VerifiedAt  *time.Time `json:"verified_at"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
+	IsCorrect    *bool      `gorm:"default:null" json:"is_correct"` // null until verified
+	SubmittedAt  time.Time  `json:"submitted_at"`
+	VerifiedAt   *time.Time `json:"verified_at"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
 
 	// Relations
 	Task   Task   `gorm:"foreignKey:TaskID" json:"-"`
