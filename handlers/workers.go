@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -8,8 +9,10 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
+	"github.com/karanhassan/depindot-mvp/config"
 	"github.com/karanhassan/depindot-mvp/database"
 	"github.com/karanhassan/depindot-mvp/models"
+	"github.com/karanhassan/depindot-mvp/queue"
 )
 
 // RegisterWorkerRequest represents worker registration request
@@ -124,48 +127,35 @@ func GetNextTask(c *gin.Context) {
 		return
 	}
 
-	// Find a task that:
-	// 1. Status is "pending"
-	// 2. Worker hasn't worked on this task yet
-	// 3. Task doesn't have enough results yet
+	// Update worker last_seen (also when no task is available — the worker is alive)
+	worker.LastSeen = time.Now()
+	database.DB.Save(&worker)
 
+	// Atomically lease the oldest pending task this worker hasn't answered yet.
 	// Optional: only hand out task types this worker can run,
 	// e.g. ?model_types=image_classification,text_classification
-	query := database.DB.Where("status = ?", "pending").
-		Where("id NOT IN (?)",
-			database.DB.Table("results").
-				Select("task_id").
-				Where("worker_id = ?", workerID),
-		)
-	if types := parseModelTypes(c.Query("model_types")); len(types) > 0 {
-		query = query.Where("model_type IN ?", types)
-	}
-
-	var task models.Task
-	err = query.Order("created_at ASC").First(&task).Error
-
-	if err != nil {
+	task, err := queue.Claim(database.DB, workerID, parseModelTypes(c.Query("model_types")), config.LeaseTTL())
+	if errors.Is(err, queue.ErrNoTask) {
 		c.JSON(http.StatusNotFound, gin.H{
 			"message": "No tasks available at the moment",
 		})
 		return
 	}
-
-	// Update task status to "assigned" (only if still pending)
-	database.DB.Model(&task).
-		Where("id = ? AND status = ?", task.ID, "pending").
-		Update("status", "assigned")
-
-	// Update worker last_seen
-	worker.LastSeen = time.Now()
-	database.DB.Save(&worker)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"error":   "Failed to claim task",
+			"details": err.Error(),
+		})
+		return
+	}
 
 	// Return task
 	c.JSON(http.StatusOK, gin.H{
-		"task_id":    task.ID,
-		"task_data":  task.TaskData,
-		"model_type": task.ModelType,
-		"message":    "Task assigned successfully",
+		"task_id":          task.ID,
+		"task_data":        task.TaskData,
+		"model_type":       task.ModelType,
+		"lease_expires_at": task.LeaseExpiresAt,
+		"message":          "Task assigned successfully",
 	})
 }
 
@@ -245,16 +235,17 @@ func SubmitResult(c *gin.Context) {
 		return
 	}
 
-	// Create result
-	newResult := models.Result{
-		TaskID:      taskID,
-		WorkerID:    workerID,
-		ResultData:  req.ResultData,
-		IsVerified:  false,
-		SubmittedAt: time.Now(),
+	// Save the result and release the lease. The task goes back to "pending"
+	// until it has RequiredWorkers results, then moves to "processing".
+	newResult, resultsCount, newStatus, err := queue.Complete(database.DB, taskID, workerID, req.ResultData)
+	if errors.Is(err, queue.ErrLeaseNotHeld) {
+		c.JSON(http.StatusConflict, gin.H{
+			"error":  "Task is not leased to this worker",
+			"reason": "Lease expired and the task was returned to the queue, or it was never assigned to you",
+		})
+		return
 	}
-
-	if err := database.DB.Create(&newResult).Error; err != nil {
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error":   "Failed to submit result",
 			"details": err.Error(),
@@ -262,15 +253,7 @@ func SubmitResult(c *gin.Context) {
 		return
 	}
 
-	// Update task status to "processing" if it was "assigned"
-	if task.Status == "assigned" {
-		database.DB.Model(&task).Update("status", "processing")
-	}
-
-	// TODO: Trigger verification (Day 5)
-	// For now, just count results
-	var resultsCount int64
-	database.DB.Model(&models.Result{}).Where("task_id = ?", taskID).Count(&resultsCount)
+	// TODO: Trigger verification once a task reaches "processing" (Day 5)
 
 	// Return success
 	c.JSON(http.StatusCreated, gin.H{
@@ -279,6 +262,7 @@ func SubmitResult(c *gin.Context) {
 		"worker_id":     workerID,
 		"results_count": resultsCount,
 		"required":      task.RequiredWorkers,
+		"task_status":   newStatus,
 		"message":       "Result submitted successfully",
 	})
 }

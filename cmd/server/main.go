@@ -1,16 +1,20 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"log"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/karanhassan/depindot-mvp/config"
 	"github.com/karanhassan/depindot-mvp/database"
 	"github.com/karanhassan/depindot-mvp/handlers"
+	"github.com/karanhassan/depindot-mvp/queue"
 )
 
 func main() {
@@ -22,6 +26,16 @@ func main() {
 	database.Migrate()
 	database.Seed()
 	database.SeedImageTasks()
+
+	// Task leases: sweep once now (frees tasks stuck from a previous run),
+	// then keep returning expired leases to the queue in the background.
+	leaseTTL, reapEvery := config.LeaseTTL(), config.LeaseReapInterval()
+	if n, err := queue.ReapExpired(database.DB, time.Now()); err != nil {
+		log.Println("⚠️  Initial lease sweep failed:", err)
+	} else {
+		log.Printf("♻️  Leases: TTL %s, reaper every %s, %d stale task(s) requeued at startup\n", leaseTTL, reapEvery, n)
+	}
+	queue.StartReaper(context.Background(), database.DB, reapEvery)
 
 	// Setup graceful shutdown
 	setupGracefulShutdown()

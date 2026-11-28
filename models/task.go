@@ -16,6 +16,13 @@ type Task struct {
 	IsCanary        bool      `gorm:"default:false" json:"is_canary"`
 	CanaryAnswer    *string   `gorm:"type:text" json:"-"` // Hidden from JSON
 	RequiredWorkers int       `gorm:"default:3" json:"required_workers"`
+
+	// Lease: set while a worker holds the task (status "assigned").
+	// If the lease expires without a submit, the reaper puts the task back
+	// to "pending" so another worker can take it.
+	AssignedWorkerID *uuid.UUID `gorm:"type:uuid;index" json:"assigned_worker_id"`
+	LeaseExpiresAt   *time.Time `gorm:"index" json:"lease_expires_at"`
+
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
 
