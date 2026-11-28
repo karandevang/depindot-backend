@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"encoding/base64"
 	"net/http"
 	"time"
 
@@ -39,18 +40,30 @@ func CreateTask(c *gin.Context) {
 	}
 
 	// Validate model type
+	// image_classification: task_data is a Base64-encoded JPEG/PNG; workers
+	// return the top label (e.g. "golden retriever") as result_data.
 	validModelTypes := map[string]bool{
-		"text-embedding":  true,
-		"image-embedding": true,
-		"text-generation": true,
+		"image_classification": true,
+		"text-embedding":       true,
+		"image-embedding":      true,
+		"text-generation":      true,
 	}
 
 	if !validModelTypes[req.ModelType] {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error":       "Invalid model_type",
-			"valid_types": []string{"text-embedding", "image-embedding", "text-generation"},
+			"valid_types": []string{"image_classification", "text-embedding", "image-embedding", "text-generation"},
 		})
 		return
+	}
+
+	if req.ModelType == "image_classification" {
+		if _, err := base64.StdEncoding.DecodeString(req.TaskData); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error": "task_data must be a Base64-encoded image for image_classification",
+			})
+			return
+		}
 	}
 
 	// Create task

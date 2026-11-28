@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -128,14 +129,20 @@ func GetNextTask(c *gin.Context) {
 	// 2. Worker hasn't worked on this task yet
 	// 3. Task doesn't have enough results yet
 
-	var task models.Task
-	err = database.DB.Where("status = ?", "pending").
+	// Optional: only hand out task types this worker can run,
+	// e.g. ?model_types=image_classification,text_classification
+	query := database.DB.Where("status = ?", "pending").
 		Where("id NOT IN (?)",
 			database.DB.Table("results").
 				Select("task_id").
 				Where("worker_id = ?", workerID),
-		).
-		First(&task).Error
+		)
+	if types := parseModelTypes(c.Query("model_types")); len(types) > 0 {
+		query = query.Where("model_type IN ?", types)
+	}
+
+	var task models.Task
+	err = query.Order("created_at ASC").First(&task).Error
 
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{
@@ -230,10 +237,10 @@ func SubmitResult(c *gin.Context) {
 		return
 	}
 
-	// Validate result_data is not empty
-	if len(req.ResultData) < 3 {
+	// Validate result_data is not empty (short labels like "ox" are valid)
+	if strings.TrimSpace(req.ResultData) == "" {
 		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "result_data must be valid (at least 3 characters)",
+			"error": "result_data must not be empty",
 		})
 		return
 	}
@@ -328,4 +335,16 @@ func GetWorkerStats(c *gin.Context) {
 		"last_seen":        worker.LastSeen,
 		"member_since":     worker.CreatedAt,
 	})
+}
+
+// parseModelTypes splits a comma-separated model_types query value,
+// dropping blanks: "image_classification, ,x" -> ["image_classification","x"].
+func parseModelTypes(raw string) []string {
+	var types []string
+	for _, t := range strings.Split(raw, ",") {
+		if t = strings.TrimSpace(t); t != "" {
+			types = append(types, t)
+		}
+	}
+	return types
 }

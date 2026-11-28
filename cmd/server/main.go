@@ -21,6 +21,7 @@ func main() {
 	database.Connect()
 	database.Migrate()
 	database.Seed()
+	database.SeedImageTasks()
 
 	// Setup graceful shutdown
 	setupGracefulShutdown()
