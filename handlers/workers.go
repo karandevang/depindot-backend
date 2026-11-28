@@ -237,7 +237,10 @@ func SubmitResult(c *gin.Context) {
 
 	// Save the result and release the lease. The task goes back to "pending"
 	// until it has RequiredWorkers results, then moves to "processing".
-	newResult, resultsCount, newStatus, err := queue.Complete(database.DB, taskID, workerID, req.ResultData)
+	// The worker is credited WORKER_REWARD_PER_TASK for the accepted result.
+	// TODO: credit only once the result is verified (majority vote / canaries).
+	reward := config.WorkerRewardMicros()
+	newResult, resultsCount, newStatus, err := queue.Complete(database.DB, taskID, workerID, req.ResultData, reward)
 	if errors.Is(err, queue.ErrLeaseNotHeld) {
 		c.JSON(http.StatusConflict, gin.H{
 			"error":  "Task is not leased to this worker",
@@ -255,16 +258,35 @@ func SubmitResult(c *gin.Context) {
 
 	// TODO: Trigger verification once a task reaches "processing" (Day 5)
 
-	// Return success
-	c.JSON(http.StatusCreated, gin.H{
+	// Return success, with the worker's updated earnings so the app shows the
+	// server's numbers instead of counting locally.
+	resp := gin.H{
 		"result_id":     newResult.ID,
 		"task_id":       taskID,
 		"worker_id":     workerID,
 		"results_count": resultsCount,
 		"required":      task.RequiredWorkers,
 		"task_status":   newStatus,
+		"reward":        config.MicrosToDollars(newResult.RewardMicros),
 		"message":       "Result submitted successfully",
-	})
+	}
+	if e, err := queue.WorkerEarnings(database.DB, workerID, time.Now()); err == nil {
+		resp["earnings"] = earningsJSON(e)
+	}
+	c.JSON(http.StatusCreated, resp)
+}
+
+// earningsJSON is the earnings block shared by submit-result and worker stats.
+func earningsJSON(e queue.Earnings) gin.H {
+	return gin.H{
+		"total":           config.MicrosToDollars(e.TotalMicros),
+		"last_24h":        config.MicrosToDollars(e.Last24hMicros),
+		"last_7d":         config.MicrosToDollars(e.Last7dMicros),
+		"paid_tasks":      e.Results,
+		"paid_tasks_24h":  e.Last24hResults,
+		"reward_per_task": config.MicrosToDollars(config.WorkerRewardMicros()),
+		"currency":        "USD",
+	}
 }
 
 // GetWorkerStats handles GET /api/worker/:id/stats
@@ -305,8 +327,18 @@ func GetWorkerStats(c *gin.Context) {
 		accuracy = float64(worker.CorrectTasks) / float64(worker.TotalTasks) * 100
 	}
 
+	earnings, err := queue.WorkerEarnings(database.DB, workerID, time.Now())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"error":   "Failed to load earnings",
+			"details": err.Error(),
+		})
+		return
+	}
+
 	// Return stats
 	c.JSON(http.StatusOK, gin.H{
+		"earnings":         earningsJSON(earnings),
 		"worker_id":        worker.ID,
 		"device_id":        worker.DeviceID,
 		"reputation_score": worker.ReputationScore,

@@ -214,7 +214,7 @@ func TestExpiredLeaseIsRequeuedForAnotherWorker(t *testing.T) {
 	}
 
 	// The slow worker's late submit is rejected: it no longer holds the lease.
-	if _, _, _, err := Complete(db, id, slow, "late"); !errors.Is(err, ErrLeaseNotHeld) {
+	if _, _, _, err := Complete(db, id, slow, "late", 80_000); !errors.Is(err, ErrLeaseNotHeld) {
 		t.Fatalf("late Complete = %v, want ErrLeaseNotHeld", err)
 	}
 }
@@ -245,7 +245,7 @@ func TestCompleteRequeuesUntilRequiredResults(t *testing.T) {
 		if _, err := Claim(db, w, nil, time.Minute); err != nil {
 			t.Fatalf("worker %d Claim: %v", i, err)
 		}
-		_, count, status, err := Complete(db, id, w, "label")
+		_, count, status, err := Complete(db, id, w, "label", 80_000)
 		if err != nil {
 			t.Fatalf("worker %d Complete: %v", i, err)
 		}
@@ -272,19 +272,59 @@ func TestCompleteRejectsWorkerWithoutLease(t *testing.T) {
 	id := newTask(t, db, 3, time.Now())
 
 	// Never claimed: no one may submit.
-	if _, _, _, err := Complete(db, id, holder, "x"); !errors.Is(err, ErrLeaseNotHeld) {
+	if _, _, _, err := Complete(db, id, holder, "x", 80_000); !errors.Is(err, ErrLeaseNotHeld) {
 		t.Fatalf("Complete on unclaimed task = %v, want ErrLeaseNotHeld", err)
 	}
 	if _, err := Claim(db, holder, nil, time.Minute); err != nil {
 		t.Fatalf("Claim: %v", err)
 	}
 	// Claimed by someone else.
-	if _, _, _, err := Complete(db, id, stranger, "x"); !errors.Is(err, ErrLeaseNotHeld) {
+	if _, _, _, err := Complete(db, id, stranger, "x", 80_000); !errors.Is(err, ErrLeaseNotHeld) {
 		t.Fatalf("Complete by stranger = %v, want ErrLeaseNotHeld", err)
 	}
 	var results int64
 	db.Model(&models.Result{}).Count(&results)
 	if results != 0 {
 		t.Fatalf("%d results saved by rejected submits, want 0", results)
+	}
+}
+
+// Earnings come from the reward stored on each accepted result, summed over
+// rolling windows; sub-cent rewards add up exactly.
+func TestWorkerEarningsSumsCreditedRewards(t *testing.T) {
+	db := testDB(t)
+	w, other := newWorker(t, db), newWorker(t, db)
+
+	pay := func(worker uuid.UUID, reward int64) uuid.UUID {
+		newTask(t, db, 3, time.Now())
+		// Complete whichever task the worker is handed (the oldest it hasn't answered)
+		task, err := Claim(db, worker, nil, time.Minute)
+		if err != nil {
+			t.Fatalf("Claim: %v", err)
+		}
+		res, _, _, err := Complete(db, task.ID, worker, "label", reward)
+		if err != nil {
+			t.Fatalf("Complete: %v", err)
+		}
+		return res.ID
+	}
+	pay(w, 80_000)        // $0.08 now
+	pay(w, 1_500)         // $0.0015 now
+	old := pay(w, 80_000) // $0.08, moved to 3 days ago below
+	pay(other, 999_000)   // someone else's earnings must not count
+	db.Model(&models.Result{}).Where("id = ?", old).Update("submitted_at", time.Now().Add(-72*time.Hour))
+
+	e, err := WorkerEarnings(db, w, time.Now())
+	if err != nil {
+		t.Fatalf("WorkerEarnings: %v", err)
+	}
+	want := Earnings{TotalMicros: 161_500, Last24hMicros: 81_500, Last7dMicros: 161_500, Results: 3, Last24hResults: 2}
+	if e != want {
+		t.Fatalf("earnings = %+v, want %+v", e, want)
+	}
+
+	none, err := WorkerEarnings(db, newWorker(t, db), time.Now())
+	if err != nil || none != (Earnings{}) {
+		t.Fatalf("new worker earnings = %+v, %v; want zero", none, err)
 	}
 }

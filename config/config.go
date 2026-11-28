@@ -2,6 +2,7 @@ package config
 
 import (
 	"log"
+	"math"
 	"os"
 	"strconv"
 	"time"
@@ -29,6 +30,27 @@ func LeaseTTL() time.Duration {
 // (LEASE_REAP_INTERVAL_SECONDS, default 15).
 func LeaseReapInterval() time.Duration {
 	return secondsEnv("LEASE_REAP_INTERVAL_SECONDS", 15)
+}
+
+// WorkerRewardMicros is what a worker earns per accepted result, in millionths
+// of a dollar. Set WORKER_REWARD_PER_TASK in dollars (default "0.08").
+func WorkerRewardMicros() int64 {
+	const def = 80_000
+	v := os.Getenv("WORKER_REWARD_PER_TASK")
+	if v == "" {
+		return def
+	}
+	dollars, err := strconv.ParseFloat(v, 64)
+	if err != nil || dollars < 0 {
+		log.Printf("⚠️  Ignoring invalid WORKER_REWARD_PER_TASK=%q, using $0.08\n", v)
+		return def
+	}
+	return int64(math.Round(dollars * 1_000_000))
+}
+
+// MicrosToDollars converts a micro-dollar amount for display in JSON.
+func MicrosToDollars(micros int64) float64 {
+	return float64(micros) / 1_000_000
 }
 
 func secondsEnv(key string, def int) time.Duration {

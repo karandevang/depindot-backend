@@ -75,9 +75,11 @@ RETURNING *`, "TYPE_FILTER", typeFilter, 1)
 // The worker must hold the task's lease. A lease that has expired but not yet
 // been reaped is still honoured, since no one else has the task.
 //
+// rewardMicros is credited to the worker on the saved result (see WorkerEarnings).
+//
 // Returns the saved result, the task's total result count, and the task's
 // new status ("pending" if it needs more results, "processing" if it has enough).
-func Complete(db *gorm.DB, taskID, workerID uuid.UUID, resultData string) (models.Result, int64, string, error) {
+func Complete(db *gorm.DB, taskID, workerID uuid.UUID, resultData string, rewardMicros int64) (models.Result, int64, string, error) {
 	var (
 		result models.Result
 		count  int64
@@ -94,8 +96,9 @@ func Complete(db *gorm.DB, taskID, workerID uuid.UUID, resultData string) (model
 		}
 
 		result = models.Result{
-			TaskID:      taskID,
-			WorkerID:    workerID,
+			TaskID:       taskID,
+			WorkerID:     workerID,
+			RewardMicros: rewardMicros,
 			ResultData:  resultData,
 			SubmittedAt: time.Now().UTC(),
 		}
