@@ -1,0 +1,37 @@
+package models
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+)
+
+// Task represents an AI inference task
+type Task struct {
+	ID              uuid.UUID `gorm:"type:uuid;primary_key" json:"id"`
+	TaskData        string    `gorm:"type:text;not null" json:"task_data"`
+	ModelType       string    `gorm:"type:varchar(50);not null" json:"model_type"`
+	Status          string    `gorm:"type:varchar(20);default:'pending'" json:"status"`
+	IsCanary        bool      `gorm:"default:false" json:"is_canary"`
+	CanaryAnswer    *string   `gorm:"type:text" json:"-"` // Hidden from JSON
+	RequiredWorkers int       `gorm:"default:3" json:"required_workers"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+
+	// Relations
+	Results []Result `gorm:"foreignKey:TaskID" json:"-"`
+}
+
+// BeforeCreate hook sets UUID before creating task
+func (task *Task) BeforeCreate(tx *gorm.DB) error {
+	if task.ID == uuid.Nil {
+		task.ID = uuid.New()
+	}
+	return nil
+}
+
+// TableName specifies the table name
+func (Task) TableName() string {
+	return "tasks"
+}
